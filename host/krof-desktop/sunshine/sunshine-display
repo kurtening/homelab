@@ -313,10 +313,26 @@ def remote(state):
     print("DP-1 disabled. Test a fresh stream before confirming.")
 
 
+def restore_mode(user, saved):
+    # COSMIC can cancel a configuration while processing the connector hotplug.
+    # It also remembers the physical-only layout and may already have restored it.
+    for attempt in range(4):
+        try:
+            if physical_mode(randr(user, "list", "--kdl")) == saved:
+                return True
+            if attempt < 3:
+                randr(user, "mode", *saved)
+        except (RuntimeError, subprocess.CalledProcessError):
+            pass
+        if attempt < 3:
+            time.sleep(0.5)
+    return False
+
+
 def restore_display(state):
     user = state["user"]
     if not OWNED.exists():
-        return
+        return True
     try:
         user_wayland(user)
     except (RuntimeError, subprocess.CalledProcessError):
@@ -330,9 +346,9 @@ def restore_display(state):
         require(enabled(user, PHYSICAL), "Could not restore DP-1; leaving the virtual output active")
         # Use the saved layout after removing the second output from the topology.
         detach()
-        randr(user, "mode", *state["mode"])
-        return
+        return restore_mode(user, state["mode"])
     detach()
+    return True
 
 
 def local(state, full=False):
@@ -344,7 +360,7 @@ def local(state, full=False):
         for relative in IDLE_VALUES:
             original = backup / relative
             write_user(user, relative, original.read_bytes() if original.exists() else None)
-    restore_display(state)
+    mode_restored = restore_display(state)
     MODE.unlink(missing_ok=True)
     if full and DROPIN.exists():
         require(DROPIN.read_text() == DROPIN_TEXT, "The managed drop-in was modified")
@@ -363,6 +379,7 @@ def local(state, full=False):
         state["phase"] = "local"
         save_state(state)
     print(f"Restored the physical display. Private backups: {state['backup']}")
+    require(mode_restored, "Sunshine was restored, but COSMIC did not confirm the saved physical display mode")
 
 
 def boot_id():
