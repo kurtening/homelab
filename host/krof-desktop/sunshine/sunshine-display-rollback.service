@@ -1,0 +1,7 @@
+[Unit]
+Description=Restore the previous COSMIC and Sunshine configuration
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sunshine-display rollback
+TimeoutStartSec=150s

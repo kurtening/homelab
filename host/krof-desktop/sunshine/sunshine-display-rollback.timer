@@ -1,0 +1,9 @@
+[Unit]
+Description=Revert unconfirmed Sunshine display changes after five minutes
+
+[Timer]
+OnActiveSec=5min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
