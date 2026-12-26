@@ -1,0 +1,4 @@
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sunshine-display check
+TimeoutStartSec=120s

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Display · krof-desktop</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0c1117;color:#ebeff6;font:16px/1.5 system-ui,sans-serif}
+main{max-width:540px;margin:5vh auto;padding:22px}header,div,section{display:flex;align-items:center;justify-content:space-between;gap:12px}
+h1{font-size:28px;letter-spacing:-1px;margin:0}h2{font:600 12px system-ui;letter-spacing:2px;color:#98a7bb;text-transform:uppercase;margin:36px 0 14px}
+button,dl{background:#161f2a;border:1px solid #303b49;border-radius:16px;color:inherit;padding:14px}
+button{flex:1;font:600 15px system-ui;cursor:pointer}button:hover{border-color:#7bdaca}
+button[aria-pressed=true]{background:#123632;color:#83efce;border-color:#52c8a4}
+button:disabled{cursor:default}svg{display:block;margin:12px auto 18px;width:40px;fill:none;stroke:currentColor;stroke-width:1.5}
+small{display:block;color:#a9b7c5;margin:6px 0}#link{color:#80e4bb;font-size:14px}dl{padding:4px 18px}
+div{padding:13px 0;border-bottom:1px solid #28333e;font-size:14px}div:last-child{border:0}
+dt{color:#a9b7c5}dd{margin:0;text-align:right}p{color:#b7cadb;font-size:14px;min-height:42px}
+#recover{color:#ffc38e}#accept{background:#215748}[hidden]{display:none}
+</style>
+<main>
+<header><h1>krof-desktop</h1><span id="link">Checking…</span></header>
+<h2>Display mode</h2>
+<section>
+<button id="local"><svg viewBox="0 0 32 32"><rect x="2" y="4" width="28" height="19" rx="3"/><path d="M16 23v5m-7 0h14"/></svg>Monitor<small>Desk display</small></button>
+<button id="remote"><svg viewBox="0 0 32 32"><path d="M28 20A13 13 0 0 1 12 4a13 13 0 1 0 16 16Z"/></svg>Virtual<small>1080p · 60 Hz</small></button>
+</section>
+<p id="message" role="status">Reading display settings…</p>
+<section id="pending" hidden><button id="accept">Keep display</button><button id="cancel">Revert</button></section>
+<h2>System status</h2>
+<dl>
+<div><dt>Monitor</dt><dd id="dp">—</dd></div>
+<div><dt>Virtual</dt><dd id="hdmi">—</dd></div>
+<div><dt>Sunshine</dt><dd id="sun">—</dd></div>
+<div><dt>Moonlight</dt><dd id="moon">—</dd></div>
+<div><dt>Next boot</dt><dd id="saved">—</dd></div>
+</dl>
+<section><button id="restart">Restart Sunshine</button><button id="recover">Restore monitor</button></section>
+</main>
+<script>
+const el=id=>document.getElementById(id), put=(id,v)=>el(id).textContent=v
+let busy=false, reading=false, errorUntil=0
+async function poll(){
+ if(busy||reading)return
+ reading=true
+ try{
+  const r=await fetch('/status')
+  if(!r.ok)throw Error()
+  const s=await r.json()
+  if(busy)return
+  put('link','● Online')
+  put('dp',s.monitor||'Disabled')
+  put('hdmi',s.virtual||'Disabled')
+  put('sun',s.running?'Running':'Stopped')
+  put('moon',s.live?'Connected':'Disconnected')
+  put('saved',s.saved)
+  for(const id of ['remote','local']){
+   const active=id==='remote'?!!s.virtual&&!s.monitor:!!s.monitor&&!s.virtual
+   el(id).setAttribute('aria-pressed',active)
+   el(id).disabled=active||!!s.target
+  }
+  el('pending').hidden=!s.target
+  el('restart').disabled=!!s.target
+  if(Date.now()>errorUntil)put('message',s.target?
+   'Reverts in '+s.seconds+'s. Verify '+(s.target==='remote'?'Virtual in Moonlight':'the monitor at your desk or in Moonlight')+', then keep the display if prompted.':
+   s.result||'Choose a display. Switching restarts Sunshine.')
+ }catch{
+  put('link','Unavailable')
+  if(!busy)put('message','Cannot read status. Retrying…')
+ }finally{reading=false}
+}
+for(const b of document.querySelectorAll('button'))b.onclick=async()=>{
+ if(busy)return
+ if(b.id!=='accept'&&!confirm(b.innerText.split('\n')[0]+'? This can interrupt an active stream. Reconnect in Moonlight afterwards.'))return
+ busy=true
+ put('message','Applying display settings…')
+ try{
+  const r=await fetch('/action/'+b.id,{method:'POST',headers:{'X-Display-Token':'TOKEN_HERE'}})
+  if(!r.ok)throw Error()
+  errorUntil=0
+ }catch{
+  put('message','Change could not be verified. Check status, reload and retry.')
+  errorUntil=Date.now()+6000
+ }finally{busy=false;poll()}
+}
+poll()
+setInterval(poll,3000)
+</script>
+</html>
