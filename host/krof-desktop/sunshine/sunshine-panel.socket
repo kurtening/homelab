@@ -1,0 +1,6 @@
+[Socket]
+ListenStream=/run/sunshine-panel.sock
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

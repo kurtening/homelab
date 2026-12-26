@@ -1,0 +1,10 @@
+[Socket]
+ListenStream=/run/sunshine-control.sock
+SocketUser=kurtening
+SocketGroup=sunshine-panel
+SocketMode=0660
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

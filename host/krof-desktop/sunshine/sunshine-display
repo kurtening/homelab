@@ -452,6 +452,11 @@ def remote_apps():
         app["prep-cmd"] = [step for step in steps
                            if not any(re.search(r"\bxrandr\b.*\bHDMI-1\b", step.get(key, ""))
                                       for key in ("do", "undo"))]
+    if TILES.is_file():
+        for mode, title in (("local", "Monitor Desktop"), ("remote", "Virtual Desktop")):
+            require(all(app["name"] != title for app in data["apps"]), "Duplicate desktop tile")
+            data["apps"].append({"name": title, "image-path": "desktop.png",
+                                 "prep-cmd": [{"do": f"/usr/local/sbin/sunshine-display tile {mode}"}]})
     apps = Path(os.environ["XDG_RUNTIME_DIR"]) / "sunshine-display-apps.json"
     atomic(apps, json.dumps(data).encode())
     return apps
@@ -477,22 +482,255 @@ def serve():
                 args = []
                 if not enabled(None, PHYSICAL):
                     randr(None, "enable", PHYSICAL)
+    elif TILES.is_file():
+        args = ["capture=kms", "encoder=vulkan", f"adapter_name={RENDER.resolve(strict=True)}",
+                f"file_apps={remote_apps()}"]
     os.execv("/usr/bin/sunshine", ["sunshine", *args])
+
+
+# Ordinary switches never invoke the installation rollback or edit greetd.
+DEADLINE = "sunshine-switch-deadline.timer"
+VERIFY = "sunshine-switch-check.timer"
+SOCK = "/run/sunshine-control.sock"
+TILES = Path("/etc/sunshine-display/tiles")
+PENDING = STATE / "pending.json"
+RESULT = STATE / "result"
+PHASE = {"local": "local", "remote": "persistent"}
+
+
+def pending():
+    if PENDING.exists():
+        data = json.loads(PENDING.read_text())
+        if data["boot"] == boot_id():
+            return data
+
+
+def stream(state, since=0):
+    def query(*cmd):
+        return as_user(state["user"], *cmd, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+    invocation = query("/usr/bin/systemctl", "--user", "show", SUNSHINE,
+                       "-p", "InvocationID", "--value")
+    if not re.fullmatch("[0-9a-f]{32}", invocation):
+        return False, False, None
+    running = query("/usr/bin/systemctl", "--user", "show", SUNSHINE,
+                    "-p", "ActiveState", "--value") == "active"
+    log = query("/usr/bin/journalctl", "--user", "--no-pager", "-o", "cat",
+                "--since", f"@{since:.6f}", f"_SYSTEMD_INVOCATION_ID={invocation}")
+    events = re.split("CLIENT (CONNECTED|DISCONNECTED)", log)
+    connected = len(events) > 1 and events[-2] == "CONNECTED"
+    ids = re.findall(r"Found connector ID \[(\d+)\]", events[-1])
+    return running, connected, ids[-1] if connected and ids else None
+
+
+def layout(state):
+    kdl = randr(state["user"], "list", "--kdl")
+    def current(name):
+        head = output(kdl, name)
+        if head and head[1] == "true":
+            m = re.search(r"^\s*mode (\d+) (\d+) (\d+) current=#true", head[2] or "", re.M)
+            if m:
+                return f"{m[1]}×{m[2]} @ {int(m[3])/1000:g} Hz"
+            return "Unknown"
+    return current(PHYSICAL), current(VIRTUAL)
+
+
+def ready(state, target):
+    dp, hdmi = layout(state)
+    if target == "remote":
+        return not dp and hdmi == "1920×1080 @ 60 Hz" and OWNED.exists()
+    return bool(dp and not hdmi and not OWNED.exists()
+                and physical_mode(randr(state["user"], "list", "--kdl")) == state["mode"])
+
+
+def apply_mode(state, target, restart_service):
+    user = state["user"]
+    if target == "remote":
+        if not OWNED.exists():
+            attach((Path(state["backup"]) / "display.edid").read_bytes())
+        prepare_display(user)
+        if enabled(user, PHYSICAL):
+            randr(user, "disable", PHYSICAL)
+        set_mode(state, "remote")
+    else:
+        require((connector(PHYSICAL) / "status").read_text().strip() == "connected",
+                "Physical monitor unavailable")
+        if not enabled(user, PHYSICAL):
+            randr(user, "enable", PHYSICAL)
+        require(enabled(user, PHYSICAL), "Monitor did not activate")
+        detach()
+        require(restore_mode(user, state["mode"]), "Monitor layout failed")
+        MODE.unlink(missing_ok=True)
+    require(ready(state, target), "Unexpected layout")
+    if restart_service:
+        restart(user)
+
+
+def finish(state, target, message):
+    run("/usr/bin/systemctl", "enable" if target == "remote" else "disable", BOOT)
+    state["phase"] = PHASE[target]
+    save_state(state)
+    atomic(RESULT, message.encode())
+    PENDING.unlink(missing_ok=True)
+    run("/usr/bin/systemctl", "stop", DEADLINE, VERIFY)
+
+
+def revert(state, trial):
+    target = trial["previous"]
+    try:
+        apply_mode(state, target, True)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        target = "local"
+        apply_mode(state, target, True)
+    finish(state, target, "Switch reverted. Check the desktop before retrying.")
+
+
+def verify(state, trial, manual=False):
+    if time.monotonic() >= trial["until"]:
+        revert(state, trial)
+        return
+    target = trial["target"]
+    running, connected, actual = stream(state, trial["since"])
+    expected = connector(VIRTUAL if target == "remote" else PHYSICAL)
+    if actual and actual != (expected / "connector_id").read_text().strip():
+        revert(state, trial)
+        return
+    if not manual and (not actual or set(state.get("tested", [])) != set(PHASE)):
+        return
+    require(running and ready(state, target), "Waiting for Sunshine or display")
+    require(actual or (manual and target == "local" and not connected and not trial["tile"]),
+            "Verify a new Moonlight connection")
+    if manual and target not in state.setdefault("tested", []):
+        state["tested"].append(target)
+    finish(state, target, "Display verified and saved.")
+
+
+def switch(state, target, tile=False):
+    require(not pending(), "Switch already pending")
+    if state["phase"] == PHASE[target] and ready(state, target):
+        return
+    if state["phase"] == "local" and enabled(state["user"], PHYSICAL) and not OWNED.exists():
+        state["mode"] = physical_mode(randr(state["user"], "list", "--kdl"))
+        save_state(state)
+    previous = "remote" if state["phase"] == "persistent" else "local"
+    trial = dict(previous=previous, target=target, tile=tile, boot=boot_id(),
+                 since=time.time(), until=time.monotonic() + 300)
+    run("/usr/bin/systemctl", "restart", DEADLINE)
+    atomic(PENDING, json.dumps(trial).encode())
+    try:
+        run("/usr/bin/systemctl", "restart", VERIFY)
+        apply_mode(state, target, not tile)
+    except Exception:
+        if not tile:
+            revert(state, trial)
+        # A prep command cannot restart its own parent. Let systemd recover it.
+        else:
+            trial["until"] = 0
+            atomic(PENDING, json.dumps(trial).encode())
+        raise
+
+
+def control(state, action):
+    trial = pending()
+    if action in ("check", "expire") and not trial:
+        return {}
+    require(state and state["phase"] in PHASE.values() and "boot_id" in state,
+            "Complete the original boot trial first")
+    if action == "status":
+        dp, hdmi = layout(state)
+        running, live, actual = stream(state)
+        return dict(monitor=dp, virtual=hdmi, running=running, live=live,
+                    capture=actual, saved="Monitor" if state["phase"] == "local" else "Virtual",
+                    target=trial["target"] if trial else None,
+                    seconds=max(0, int(trial["until"] - time.monotonic())) if trial else 0,
+                    result=RESULT.read_text() if RESULT.exists() else "")
+    if action == "expire":
+        if time.monotonic() >= trial["until"] - 1:
+            revert(state, trial)
+    elif action in ("check", "accept"):
+        require(trial, "No switch pending")
+        verify(state, trial, action == "accept")
+    elif action == "cancel":
+        require(trial, "No switch pending")
+        revert(state, trial)
+    elif action == "recover":
+        apply_mode(state, "local", True)
+        finish(state, "local", "Physical monitor restored.")
+    elif action == "restart":
+        require(not trial, "Switch pending")
+        restart(state["user"])
+    else:
+        tile = action.startswith("tile-")
+        target = action.removeprefix("tile-")
+        require(target in PHASE, "Unknown operation")
+        if tile:
+            require(TILES.is_file() and set(PHASE) <= set(state.get("tested", [])),
+                    "Complete both panel trials first")
+        switch(state, target, tile)
+    return {}
+
+
+def request_tile(target):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(35)
+        client.connect(SOCK)
+        client.sendall(f"tile-{target}\n".encode())
+        require(client.makefile().readline() == "{}\n", "Display switch failed")
+
+
+def dispatch():
+    import struct
+    with socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(3)
+        pid, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        action = peer.makefile().readline(40).rstrip("\n")
+        if uid == pwd.getpwnam("sunshine-panel").pw_uid:
+            require(action in ("status", "restart", "recover", "accept", "cancel", "local", "remote"),
+                    "Unknown action")
+        else:
+            require(uid == pwd.getpwnam("kurtening").pw_uid and
+                    action in ("tile-local", "tile-remote") and
+                    Path(f"/proc/{pid}/cgroup").read_text().strip().endswith("/" + SUNSHINE),
+                    "Unauthorized caller")
+        with (STATE / "lock").open("a") as lock:
+            # A brief status poll must not prevent a Moonlight launch.
+            for attempt in range(20):
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(0.1)
+            state = json.loads(ACTIVE.read_text())
+            response = control(state, action)
+        peer.sendall(json.dumps(response).encode() + b"\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("preflight", "preview", "select", "remote", "confirm", "local",
-                                           "rollback", "status", "persist", "boot", "serve"))
-    parser.add_argument("index", type=int, choices=(0, 1), nargs="?")
+                                           "rollback", "status", "persist", "boot", "serve", "tile", "dispatch", "recover",
+                                           "switch", "check", "expire", "accept", "cancel"))
+    parser.add_argument("index", nargs="?")
+    parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    if (args.command == "select") != (args.index is not None):
-        parser.error("select requires a KMS index (0 or 1)")
+    if args.command in ("switch", "tile"):
+        require(args.index in PHASE, "Choose local or remote")
+        if args.command == "tile":
+            return request_tile(args.index)
+    elif args.command == "select":
+        require(args.index in ("0", "1"), "Choose 0 or 1")
+        args.index = int(args.index)
+    else:
+        require(args.index is None, "Unexpected argument")
     if args.command == "serve":
         require(os.geteuid() != 0, "Sunshine must run as the desktop user")
         serve()
         return
     require(os.geteuid() == 0, "Run this command with sudo on the desktop")
+    if args.command == "dispatch":
+        return dispatch()
     if args.command == "preflight":
         preflight()
         print("Display preflight passed. Verify SSH and sudo from the laptop before starting the trial.")
@@ -502,6 +740,11 @@ def main():
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = json.loads(ACTIVE.read_text()) if ACTIVE.exists() else None
+        if args.command in ("switch", "recover", "check", "expire", "accept", "cancel") or (
+                args.command == "status" and args.json):
+            print(json.dumps(control(state, args.index if args.command == "switch" else args.command)))
+            return
+        require(not pending() or args.command in ("status", "boot"), "Cancel pending switch first")
         if args.command == "status":
             print(f"Phase: {state['phase'] if state else 'inactive'}")
             for name in (PHYSICAL, VIRTUAL):
