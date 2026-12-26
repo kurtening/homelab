@@ -1,0 +1,12 @@
+[Unit]
+Description=Expose the Sunshine streaming output on the Radeon
+After=systemd-udev-trigger.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sunshine-display boot
+TimeoutStartSec=25s
+
+[Install]
+WantedBy=graphical.target

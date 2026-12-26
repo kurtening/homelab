@@ -1,0 +1,788 @@
+#!/usr/bin/python3 -I
+"""Guarded COSMIC/Sunshine display changes on krof-desktop."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+GPU = "0000:03:00.0"
+PHYSICAL = "DP-1"
+VIRTUAL = "HDMI-A-1"
+RENDER = Path(f"/dev/dri/by-path/pci-{GPU}-render")
+CARD = Path(f"/dev/dri/by-path/pci-{GPU}-card")
+STATE = Path("/var/lib/sunshine-display")
+ACTIVE = STATE / "active.json"
+RUNTIME = Path("/run/sunshine-display")
+MODE = RUNTIME / "mode.json"
+OWNED = RUNTIME / "connector"
+GREETER = Path("/etc/greetd/cosmic-greeter.toml")
+BOOT = "sunshine-display-boot.service"
+TIMER = "sunshine-display-rollback.timer"
+SUNSHINE = "app-dev.lizardbyte.app.Sunshine.service"
+DROPIN = Path(f"/etc/systemd/user/{SUNSHINE}.d/50-monitor-standby.conf")
+DROPIN_TEXT = "[Service]\nExecStart=\nExecStart=/usr/local/sbin/sunshine-display serve\n"
+IDLE = Path(".config/cosmic/com.system76.CosmicIdle/v1")
+IDLE_VALUES = (IDLE / "screen_off_time", IDLE / "suspend_on_ac_time")
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def run(*command, **kwargs):
+    return subprocess.run(command, check=True, timeout=25, **kwargs)
+
+
+def read_command(*command):
+    return run(*command, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+def atomic(path, content, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        staged = Path(file.name)
+        try:
+            file.write(content)
+            file.flush()
+            os.fchmod(file.fileno(), mode)
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def card():
+    device = CARD.resolve(strict=True).name
+    require(re.fullmatch(r"card\d+", device), "Could not resolve RX 7900 XTX DRM card")
+    return device
+
+
+def connector(name):
+    return Path(f"/sys/class/drm/{card()}-{name}")
+
+
+def controls():
+    folder = Path(f"/sys/kernel/debug/dri/{card()[4:]}/{VIRTUAL}")
+    for name in ("edid_override", "force", "trigger_hotplug"):
+        require((folder / name).is_file(), f"AMD connector lacks {name}")
+    return folder
+
+
+def edid_check(edid):
+    require(
+        len(edid) >= 128
+        and edid[:8] == bytes.fromhex("00ffffffffffff00")
+        and len(edid) == 128 * (1 + edid[126])
+        and all(sum(edid[i:i + 128]) % 256 == 0 for i in range(0, len(edid), 128)),
+        "Invalid EDID structure or checksum",
+    )
+
+
+def attach(edid):
+    target = connector(VIRTUAL)
+    require((target / "status").read_text().strip() == "disconnected",
+            "The trial connector must be unused")
+    folder = controls()
+    require((folder / "force").read_text().strip() == "unspecified"
+            and not (folder / "edid_override").read_bytes(),
+            "The trial connector already has an override")
+    edid_check(edid)
+    OWNED.touch()
+    (folder / "edid_override").write_bytes(edid)
+    # The sysfs control updates force and reprobes the connector's modes.
+    (target / "status").write_text("on\n")
+    (folder / "trigger_hotplug").write_text("1\n")
+    for _ in range(20):
+        if ((target / "status").read_text().strip() == "connected"
+                and (target / "edid").read_bytes() == edid
+                and "1920x1080" in (target / "modes").read_text().splitlines()):
+            return
+        time.sleep(0.5)
+    raise RuntimeError("AMD did not report the forced connector with the requested EDID and mode")
+
+
+def detach():
+    if OWNED.exists():
+        folder = controls()
+        (folder / "edid_override").write_bytes(b"reset")
+        (connector(VIRTUAL) / "status").write_text("detect\n")
+        (folder / "trigger_hotplug").write_text("0\n")
+        OWNED.unlink()
+
+
+def as_user(user, *command, **kwargs):
+    uid = pwd.getpwnam(user).pw_uid
+    return run("/usr/sbin/runuser", "-u", user, "--", "/usr/bin/env",
+               f"XDG_RUNTIME_DIR=/run/user/{uid}", *command, **kwargs)
+
+
+def user_systemctl(user, *command):
+    return as_user(user, "/usr/bin/systemctl", "--user", *command)
+
+
+def user_wayland(user):
+    result = as_user(user, "/usr/bin/systemctl", "--user", "show-environment",
+                     stdout=subprocess.PIPE, text=True)
+    match = re.search(r"^WAYLAND_DISPLAY=(wayland-\d+)$", result.stdout, re.M)
+    require(match, "COSMIC Wayland session is unavailable")
+    return "WAYLAND_DISPLAY=" + match[1]
+
+
+def randr(user, *args):
+    if user is None:
+        return run("/usr/bin/cosmic-randr", *args, stdout=subprocess.PIPE, text=True).stdout
+    return as_user(user, user_wayland(user), "/usr/bin/cosmic-randr", *args,
+                   stdout=subprocess.PIPE, text=True).stdout
+
+
+def output(kdl, name):
+    pattern = rf'^output "{re.escape(name)}" enabled=#(true|false)(?: \{{\n(.*?)^\}})?$'
+    return re.search(pattern, kdl, re.M | re.S)
+
+
+def enabled(user, name):
+    head = output(randr(user, "list", "--kdl"), name)
+    return bool(head and head[1] == "true")
+
+
+def physical_mode(kdl):
+    head = output(kdl, PHYSICAL)
+    require(head and head[1] == "true", "Physical display must be active for the first trial")
+    body = head[2] or ""
+    mode = re.search(r"^\s*mode (\d+) (\d+) (\d+) current=#true(?: |$)", body, re.M)
+    position = re.search(r"^  position (-?\d+) (-?\d+)$", body, re.M)
+    scale = re.search(r"^  scale ([\d.]+)$", body, re.M)
+    transform = re.search(r'^  transform "([\w-]+)"$', body, re.M)
+    adaptive = re.search(r'^  adaptive_sync "(true|false|automatic)"$', body, re.M)
+    require(all((mode, position, scale, transform, adaptive)), "Cannot save the physical display mode")
+    return ["--refresh", f"{int(mode[3]) / 1000:.3f}", "--pos-x", position[1],
+            "--pos-y", position[2], "--scale", scale[1], "--transform", transform[1],
+            "--adaptive-sync", adaptive[1], PHYSICAL, mode[1], mode[2]]
+
+
+def prepare_display(user):
+    for _ in range(10):
+        if output(randr(user, "list", "--kdl"), VIRTUAL):
+            break
+        time.sleep(0.5)
+    else:
+        raise RuntimeError("COSMIC did not enumerate the forced output")
+    randr(user, "mode", "--test", "--refresh", "60", "--adaptive-sync", "false",
+          VIRTUAL, "1920", "1080")
+    randr(user, "mode", "--refresh", "60", "--adaptive-sync", "false", VIRTUAL, "1920", "1080")
+    head = output(randr(user, "list", "--kdl"), VIRTUAL)
+    require(head and head[1] == "true" and head[2]
+            and re.search(r"^\s*mode 1920 1080 60000 current=#true(?: |$)", head[2], re.M),
+            "The forced output is not active at 1920x1080 / 60 Hz")
+
+
+def save_state(state):
+    atomic(ACTIVE, json.dumps(state).encode())
+
+
+def set_mode(state, mode, index=0):
+    atomic(MODE, json.dumps({"uid": pwd.getpwnam(state["user"]).pw_uid,
+                             "mode": mode, "index": index}).encode(), 0o644)
+
+
+def backup_user(state, relative):
+    user = state["user"]
+    path = Path(pwd.getpwnam(user).pw_dir) / relative
+    if path.is_file():
+        backup = Path(state["backup"]) / relative
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        atomic(backup, as_user(user, "/usr/bin/cat", str(path), stdout=subprocess.PIPE).stdout)
+
+
+def write_user(user, relative, value):
+    path = Path(pwd.getpwnam(user).pw_dir) / relative
+    if value is None:
+        as_user(user, "/usr/bin/rm", "-f", str(path))
+    else:
+        as_user(user, "/usr/bin/install", "-d", str(path.parent))
+        as_user(user, "/usr/bin/tee", str(path), input=value, stdout=subprocess.DEVNULL)
+
+
+def preflight():
+    require(socket.gethostname() == "krof-desktop", "Wrong host")
+    run("/usr/bin/systemctl", "is-active", "--quiet", "tailscaled.service", "ssh.service")
+    session = read_command("/usr/bin/loginctl", "show-seat", "seat0", "-p", "ActiveSession", "--value")
+    require(session, "No active seat0 session")
+    user = read_command("/usr/bin/loginctl", "show-session", session, "-p", "Name", "--value")
+    require(user and pwd.getpwnam(user).pw_uid >= 1000, "No desktop user logged in")
+    display = randr(user, "list", "--kdl")
+    physical_mode(display)
+    controls()
+    require(RENDER.exists(), "RX 7900 XTX render node is missing")
+    edid_check((connector(PHYSICAL) / "edid").read_bytes())
+    require((connector(VIRTUAL) / "status").read_text().strip() == "disconnected",
+            "The trial connector must be unused")
+    user_systemctl(user, "is-enabled", "--quiet", SUNSHINE)
+    require(not DROPIN.exists(), "A Sunshine display drop-in already exists")
+    return user, display
+
+
+def timer(*args):
+    run("/usr/bin/systemctl", *args, TIMER)
+
+
+def restart(user):
+    user_systemctl(user, "daemon-reload")
+    user_systemctl(user, "reset-failed", SUNSHINE)
+    user_systemctl(user, "restart", SUNSHINE)
+
+
+def preview():
+    user, display = preflight()
+    backup = Path(tempfile.mkdtemp(prefix="backup-", dir=STATE))
+    state = {"user": user, "backup": str(backup), "mode": physical_mode(display),
+             "phase": "preview"}
+    edid = (connector(PHYSICAL) / "edid").read_bytes()
+    atomic(backup / "display.edid", edid)
+    atomic(backup / "outputs.kdl", display.encode())
+    atomic(backup / GREETER.name, GREETER.read_bytes())
+    for path in [Path(".config/sunshine") / item for item in ("sunshine.conf", "apps.json")] + [
+        Path(".local/state/cosmic-comp/outputs.ron"), *IDLE_VALUES
+    ]:
+        backup_user(state, path)
+    save_state(state)
+    timer("restart")
+    start_preview(state, edid)
+
+
+def start_preview(state, edid):
+    user = state["user"]
+    attach(edid)
+    prepare_display(user)
+    DROPIN.parent.mkdir(parents=True, exist_ok=True)
+    atomic(DROPIN, DROPIN_TEXT.encode(), 0o644)
+    set_mode(state, "preview")
+    restart(user)
+    print("Preview started with DP-1 enabled. Use status to compare the detected and target connector IDs.")
+
+
+def select(state, index):
+    require(state["phase"] == "preview" and OWNED.exists() and MODE.exists(),
+            "A running preview is required")
+    timer("restart")
+    set_mode(state, "preview", index)
+    restart(state["user"])
+
+
+def capture_id(state):
+    user = state["user"]
+    unit = as_user(user, "/usr/bin/systemctl", "--user", "show", SUNSHINE,
+                   "-p", "InvocationID", "--value", stdout=subprocess.PIPE, text=True)
+    invocation = unit.stdout.strip()
+    if not re.fullmatch(r"[a-f0-9]{32}", invocation) or invocation == "0" * 32:
+        return None
+    log = as_user(user, "/usr/bin/journalctl", "--user", "--no-pager", "-o", "cat",
+                  f"_SYSTEMD_INVOCATION_ID={invocation}", stdout=subprocess.PIPE, text=True)
+    found = re.findall(r"Found connector ID \[(\d+)\]", log.stdout)
+    return found[-1] if found else None
+
+
+def require_capture(state):
+    expected = (connector(VIRTUAL) / "connector_id").read_text().strip()
+    require(capture_id(state) == expected,
+            "Sunshine's current invocation has not captured the virtual connector. Check status.")
+
+
+def remote(state):
+    require(state.get("phase") == "preview" and OWNED.exists() and MODE.exists(),
+            "A working preview is required first")
+    require_capture(state)
+    timer("restart")
+    user = state["user"]
+    prepare_display(user)
+    require(enabled(user, VIRTUAL), "Virtual output could not be enabled")
+    randr(user, "disable", PHYSICAL)
+    require(not enabled(user, PHYSICAL), "Physical monitor is still enabled")
+    set_mode(state, "remote")
+    state["phase"] = "remote"
+    save_state(state)
+    restart(user)
+    print("DP-1 disabled. Test a fresh stream before confirming.")
+
+
+def restore_mode(user, saved):
+    # COSMIC can cancel a configuration while processing the connector hotplug.
+    # It also remembers the physical-only layout and may already have restored it.
+    for attempt in range(4):
+        try:
+            if physical_mode(randr(user, "list", "--kdl")) == saved:
+                return True
+            if attempt < 3:
+                randr(user, "mode", *saved)
+        except (RuntimeError, subprocess.CalledProcessError):
+            pass
+        if attempt < 3:
+            time.sleep(0.5)
+    return False
+
+
+def restore_display(state):
+    user = state["user"]
+    if not OWNED.exists():
+        return True
+    try:
+        user_wayland(user)
+    except (RuntimeError, subprocess.CalledProcessError):
+        # No running COSMIC session, for example a failed autologin.
+        relative = Path(".local/state/cosmic-comp/outputs.ron")
+        saved = Path(state["backup"]) / relative
+        write_user(user, relative, saved.read_bytes() if saved.exists() else None)
+    else:
+        if not enabled(user, PHYSICAL):
+            randr(user, "enable", PHYSICAL)
+        require(enabled(user, PHYSICAL), "Could not restore DP-1; leaving the virtual output active")
+        # Use the saved layout after removing the second output from the topology.
+        detach()
+        return restore_mode(user, state["mode"])
+    detach()
+    return True
+
+
+def local(state, full=False):
+    user = state["user"]
+    run("/usr/bin/systemctl", "disable", BOOT)
+    if full and "boot_id" in state:
+        backup = Path(state["backup"])
+        atomic(GREETER, (backup / GREETER.name).read_bytes(), GREETER.stat().st_mode & 0o777)
+        for relative in IDLE_VALUES:
+            original = backup / relative
+            write_user(user, relative, original.read_bytes() if original.exists() else None)
+    mode_restored = restore_display(state)
+    MODE.unlink(missing_ok=True)
+    if full and DROPIN.exists():
+        require(DROPIN.read_text() == DROPIN_TEXT, "The managed drop-in was modified")
+        DROPIN.unlink()
+    if Path(f"/run/user/{pwd.getpwnam(user).pw_uid}/bus").exists():
+        try:
+            user_wayland(user)
+        except (RuntimeError, subprocess.CalledProcessError):
+            user_systemctl(user, "daemon-reload")
+        else:
+            restart(user)
+    if full:
+        timer("disable", "--now")
+        ACTIVE.unlink()
+    else:
+        state["phase"] = "local"
+        save_state(state)
+    print(f"Restored the physical display. Private backups: {state['backup']}")
+    require(mode_restored, "Sunshine was restored, but COSMIC did not confirm the saved physical display mode")
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def persist(state):
+    require(state["phase"] == "confirmed" and "boot_id" not in state,
+            "Confirm the remote trial before enabling boot startup")
+    before = GREETER.read_text()
+    backup = Path(state["backup"]) / GREETER.name
+    require(before.encode() == backup.read_bytes(), "Greeter configuration changed since the trial")
+    require("initial_session" not in tomllib.loads(before), "Greeter already has an initial session")
+    after = before.rstrip() + ("\n\n[initial_session]\n"
+                               'command = "/usr/bin/start-cosmic"\n'
+                               f'user = {json.dumps(state["user"])}\n')
+    tomllib.loads(after)
+    require(Path("/usr/bin/start-cosmic").is_file(), "COSMIC startup entrypoint missing")
+    timer("restart")
+    timer("enable")
+    state["boot_id"] = boot_id()
+    state["phase"] = "reboot-trial"
+    save_state(state)
+    atomic(GREETER, after.encode(), GREETER.stat().st_mode & 0o777)
+    for path in IDLE_VALUES:
+        write_user(state["user"], path, b"None\n")
+    run("/usr/bin/systemctl", "enable", BOOT)
+    # Live trial already passed. The boot timer will arm again on the next boot.
+    print("Reboot trial staged. Reboot from the verified SSH session within five minutes.")
+
+
+def confirm(state):
+    phase = state["phase"]
+    require(phase == "remote" or (phase == "reboot-trial" and state["boot_id"] != boot_id()),
+            "Confirm only after testing remote mode, or after performing the staged reboot")
+    require(OWNED.exists() and MODE.exists() and enabled(state["user"], VIRTUAL)
+            and not enabled(state["user"], PHYSICAL), "The monitor-off layout is not active")
+    require_capture(state)
+    if phase == "remote" and "boot_id" in state:
+        run("/usr/bin/systemctl", "enable", BOOT)
+    timer("disable", "--now")
+    state["phase"] = "persistent" if "boot_id" in state else "confirmed"
+    save_state(state)
+    print("Accepted. Automatic trial rollback is disarmed.")
+
+
+def boot(state):
+    require(state["phase"] in ("reboot-trial", "persistent"), "Remote boot mode has not been accepted")
+    try:
+        for _ in range(10):
+            if CARD.exists() and RENDER.exists():
+                break
+            time.sleep(0.5)
+        attach((Path(state["backup"]) / "display.edid").read_bytes())
+        set_mode(state, "remote")
+    except (OSError, RuntimeError):
+        detach()
+        raise
+
+
+def remote_apps():
+    config = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "sunshine"
+    settings = config / "sunshine.conf"
+    require(not settings.exists() or not re.search(r"^\s*file_apps\s*=", settings.read_text(), re.M),
+            "Sunshine uses a custom apps.json path")
+    data = json.loads((config / "apps.json").read_text())
+    for app in data["apps"]:
+        steps = app.get("prep-cmd", [])
+        # The wrapper sets the COSMIC mode once. Keep all unrelated prep and undo hooks.
+        app["prep-cmd"] = [step for step in steps
+                           if not any(re.search(r"\bxrandr\b.*\bHDMI-1\b", step.get(key, ""))
+                                      for key in ("do", "undo"))]
+    if TILES.is_file():
+        for mode, title in (("local", "Monitor Desktop"), ("remote", "Virtual Desktop")):
+            require(all(app["name"] != title for app in data["apps"]), "Duplicate desktop tile")
+            data["apps"].append({"name": title, "image-path": "desktop.png",
+                                 "prep-cmd": [{"do": f"/usr/local/sbin/sunshine-display tile {mode}"}]})
+    apps = Path(os.environ["XDG_RUNTIME_DIR"]) / "sunshine-display-apps.json"
+    atomic(apps, json.dumps(data).encode())
+    return apps
+
+
+def serve():
+    args = []
+    if MODE.exists():
+        mode = json.loads(MODE.read_text())
+        if mode["uid"] == os.getuid():
+            try:
+                prepare_display(None)
+                apps = remote_apps()
+                adapter = RENDER.resolve(strict=True)
+                # In the installed Sunshine release KMS output_name is a numeric index.
+                args = [f"output_name={mode['index']}", "capture=kms", "encoder=vulkan",
+                        f"adapter_name={adapter}", f"file_apps={apps}"]
+                if mode["mode"] == "remote" and enabled(None, PHYSICAL):
+                    randr(None, "disable", PHYSICAL)
+                    require(not enabled(None, PHYSICAL), "Could not disable the physical output")
+            except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                print(f"sunshine-display: using default Sunshine configuration ({error})", file=sys.stderr)
+                args = []
+                if not enabled(None, PHYSICAL):
+                    randr(None, "enable", PHYSICAL)
+    elif TILES.is_file():
+        args = ["capture=kms", "encoder=vulkan", f"adapter_name={RENDER.resolve(strict=True)}",
+                f"file_apps={remote_apps()}"]
+    os.execv("/usr/bin/sunshine", ["sunshine", *args])
+
+
+# Ordinary switches never invoke the installation rollback or edit greetd.
+DEADLINE = "sunshine-switch-deadline.timer"
+VERIFY = "sunshine-switch-check.timer"
+SOCK = "/run/sunshine-control.sock"
+TILES = Path("/etc/sunshine-display/tiles")
+PENDING = STATE / "pending.json"
+RESULT = STATE / "result"
+PHASE = {"local": "local", "remote": "persistent"}
+
+
+def pending():
+    if PENDING.exists():
+        data = json.loads(PENDING.read_text())
+        if data["boot"] == boot_id():
+            return data
+
+
+def stream(state, since=0):
+    def query(*cmd):
+        return as_user(state["user"], *cmd, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+    invocation = query("/usr/bin/systemctl", "--user", "show", SUNSHINE,
+                       "-p", "InvocationID", "--value")
+    if not re.fullmatch("[0-9a-f]{32}", invocation):
+        return False, False, None
+    running = query("/usr/bin/systemctl", "--user", "show", SUNSHINE,
+                    "-p", "ActiveState", "--value") == "active"
+    log = query("/usr/bin/journalctl", "--user", "--no-pager", "-o", "cat",
+                "--since", f"@{since:.6f}", f"_SYSTEMD_INVOCATION_ID={invocation}")
+    events = re.split("CLIENT (CONNECTED|DISCONNECTED)", log)
+    connected = len(events) > 1 and events[-2] == "CONNECTED"
+    ids = re.findall(r"Found connector ID \[(\d+)\]", events[-1])
+    return running, connected, ids[-1] if connected and ids else None
+
+
+def layout(state):
+    kdl = randr(state["user"], "list", "--kdl")
+    def current(name):
+        head = output(kdl, name)
+        if head and head[1] == "true":
+            m = re.search(r"^\s*mode (\d+) (\d+) (\d+) current=#true", head[2] or "", re.M)
+            if m:
+                return f"{m[1]}×{m[2]} @ {int(m[3])/1000:g} Hz"
+            return "Unknown"
+    return current(PHYSICAL), current(VIRTUAL)
+
+
+def ready(state, target):
+    dp, hdmi = layout(state)
+    if target == "remote":
+        return not dp and hdmi == "1920×1080 @ 60 Hz" and OWNED.exists()
+    return bool(dp and not hdmi and not OWNED.exists()
+                and physical_mode(randr(state["user"], "list", "--kdl")) == state["mode"])
+
+
+def apply_mode(state, target, restart_service):
+    user = state["user"]
+    if target == "remote":
+        if not OWNED.exists():
+            attach((Path(state["backup"]) / "display.edid").read_bytes())
+        prepare_display(user)
+        if enabled(user, PHYSICAL):
+            randr(user, "disable", PHYSICAL)
+        set_mode(state, "remote")
+    else:
+        require((connector(PHYSICAL) / "status").read_text().strip() == "connected",
+                "Physical monitor unavailable")
+        if not enabled(user, PHYSICAL):
+            randr(user, "enable", PHYSICAL)
+        require(enabled(user, PHYSICAL), "Monitor did not activate")
+        detach()
+        require(restore_mode(user, state["mode"]), "Monitor layout failed")
+        MODE.unlink(missing_ok=True)
+    require(ready(state, target), "Unexpected layout")
+    if restart_service:
+        restart(user)
+
+
+def finish(state, target, message):
+    run("/usr/bin/systemctl", "enable" if target == "remote" else "disable", BOOT)
+    state["phase"] = PHASE[target]
+    save_state(state)
+    atomic(RESULT, message.encode())
+    PENDING.unlink(missing_ok=True)
+    run("/usr/bin/systemctl", "stop", DEADLINE, VERIFY)
+
+
+def revert(state, trial):
+    target = trial["previous"]
+    try:
+        apply_mode(state, target, True)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        target = "local"
+        apply_mode(state, target, True)
+    finish(state, target, "Switch reverted. Check the desktop before retrying.")
+
+
+def verify(state, trial, manual=False):
+    if time.monotonic() >= trial["until"]:
+        revert(state, trial)
+        return
+    target = trial["target"]
+    running, connected, actual = stream(state, trial["since"])
+    expected = connector(VIRTUAL if target == "remote" else PHYSICAL)
+    if actual and actual != (expected / "connector_id").read_text().strip():
+        revert(state, trial)
+        return
+    if not manual and (not actual or set(state.get("tested", [])) != set(PHASE)):
+        return
+    require(running and ready(state, target), "Waiting for Sunshine or display")
+    require(actual or (manual and target == "local" and not connected and not trial["tile"]),
+            "Verify a new Moonlight connection")
+    if manual and target not in state.setdefault("tested", []):
+        state["tested"].append(target)
+    finish(state, target, "Display verified and saved.")
+
+
+def switch(state, target, tile=False):
+    require(not pending(), "Switch already pending")
+    if state["phase"] == PHASE[target] and ready(state, target):
+        return
+    if state["phase"] == "local" and enabled(state["user"], PHYSICAL) and not OWNED.exists():
+        state["mode"] = physical_mode(randr(state["user"], "list", "--kdl"))
+        save_state(state)
+    previous = "remote" if state["phase"] == "persistent" else "local"
+    trial = dict(previous=previous, target=target, tile=tile, boot=boot_id(),
+                 since=time.time(), until=time.monotonic() + 300)
+    run("/usr/bin/systemctl", "restart", DEADLINE)
+    atomic(PENDING, json.dumps(trial).encode())
+    try:
+        run("/usr/bin/systemctl", "restart", VERIFY)
+        apply_mode(state, target, not tile)
+    except Exception:
+        if not tile:
+            revert(state, trial)
+        # A prep command cannot restart its own parent. Let systemd recover it.
+        else:
+            trial["until"] = 0
+            atomic(PENDING, json.dumps(trial).encode())
+        raise
+
+
+def control(state, action):
+    trial = pending()
+    if action in ("check", "expire") and not trial:
+        return {}
+    require(state and state["phase"] in PHASE.values() and "boot_id" in state,
+            "Complete the original boot trial first")
+    if action == "status":
+        dp, hdmi = layout(state)
+        running, live, actual = stream(state)
+        return dict(monitor=dp, virtual=hdmi, running=running, live=live,
+                    capture=actual, saved="Monitor" if state["phase"] == "local" else "Virtual",
+                    target=trial["target"] if trial else None,
+                    seconds=max(0, int(trial["until"] - time.monotonic())) if trial else 0,
+                    result=RESULT.read_text() if RESULT.exists() else "")
+    if action == "expire":
+        if time.monotonic() >= trial["until"] - 1:
+            revert(state, trial)
+    elif action in ("check", "accept"):
+        require(trial, "No switch pending")
+        verify(state, trial, action == "accept")
+    elif action == "cancel":
+        require(trial, "No switch pending")
+        revert(state, trial)
+    elif action == "recover":
+        apply_mode(state, "local", True)
+        finish(state, "local", "Physical monitor restored.")
+    elif action == "restart":
+        require(not trial, "Switch pending")
+        restart(state["user"])
+    else:
+        tile = action.startswith("tile-")
+        target = action.removeprefix("tile-")
+        require(target in PHASE, "Unknown operation")
+        if tile:
+            require(TILES.is_file() and set(PHASE) <= set(state.get("tested", [])),
+                    "Complete both panel trials first")
+        switch(state, target, tile)
+    return {}
+
+
+def request_tile(target):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(35)
+        client.connect(SOCK)
+        client.sendall(f"tile-{target}\n".encode())
+        require(client.makefile().readline() == "{}\n", "Display switch failed")
+
+
+def dispatch():
+    import struct
+    with socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(3)
+        pid, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        action = peer.makefile().readline(40).rstrip("\n")
+        if uid == pwd.getpwnam("sunshine-panel").pw_uid:
+            require(action in ("status", "restart", "recover", "accept", "cancel", "local", "remote"),
+                    "Unknown action")
+        else:
+            require(uid == pwd.getpwnam("kurtening").pw_uid and
+                    action in ("tile-local", "tile-remote") and
+                    Path(f"/proc/{pid}/cgroup").read_text().strip().endswith("/" + SUNSHINE),
+                    "Unauthorized caller")
+        with (STATE / "lock").open("a") as lock:
+            # A brief status poll must not prevent a Moonlight launch.
+            for attempt in range(20):
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(0.1)
+            state = json.loads(ACTIVE.read_text())
+            response = control(state, action)
+        peer.sendall(json.dumps(response).encode() + b"\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("preflight", "preview", "select", "remote", "confirm", "local",
+                                           "rollback", "status", "persist", "boot", "serve", "tile", "dispatch", "recover",
+                                           "switch", "check", "expire", "accept", "cancel"))
+    parser.add_argument("index", nargs="?")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    if args.command in ("switch", "tile"):
+        require(args.index in PHASE, "Choose local or remote")
+        if args.command == "tile":
+            return request_tile(args.index)
+    elif args.command == "select":
+        require(args.index in ("0", "1"), "Choose 0 or 1")
+        args.index = int(args.index)
+    else:
+        require(args.index is None, "Unexpected argument")
+    if args.command == "serve":
+        require(os.geteuid() != 0, "Sunshine must run as the desktop user")
+        serve()
+        return
+    require(os.geteuid() == 0, "Run this command with sudo on the desktop")
+    if args.command == "dispatch":
+        return dispatch()
+    if args.command == "preflight":
+        preflight()
+        print("Display preflight passed. Verify SSH and sudo from the laptop before starting the trial.")
+        return
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    RUNTIME.mkdir(mode=0o755, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = json.loads(ACTIVE.read_text()) if ACTIVE.exists() else None
+        if args.command in ("switch", "recover", "check", "expire", "accept", "cancel") or (
+                args.command == "status" and args.json):
+            print(json.dumps(control(state, args.index if args.command == "switch" else args.command)))
+            return
+        require(not pending() or args.command in ("status", "boot"), "Cancel pending switch first")
+        if args.command == "status":
+            print(f"Phase: {state['phase'] if state else 'inactive'}")
+            for name in (PHYSICAL, VIRTUAL):
+                device = connector(name)
+                print(f"{name}: {(device / 'status').read_text().strip()}, "
+                      f"{(device / 'enabled').read_text().strip()}")
+            if state and MODE.exists():
+                expected = (connector(VIRTUAL) / "connector_id").read_text().strip()
+                print(f"Sunshine capture connector: {capture_id(state) or 'not observed'}; "
+                      f"expected virtual connector: {expected}")
+            return
+        if args.command == "preview":
+            if state and state["phase"] == "local":
+                require(enabled(state["user"], PHYSICAL), "Physical output must be active")
+                timer("restart")
+                state["phase"] = "preview"
+                save_state(state)
+                start_preview(state, (Path(state["backup"]) / "display.edid").read_bytes())
+            else:
+                require(not state, "Roll back the existing trial before starting a new preview")
+                preview()
+            return
+        if not state and args.command == "rollback":
+            return
+        require(state, "No trial is active")
+        if args.command == "local":
+            require(state["phase"] in ("confirmed", "persistent"), "Roll back the unconfirmed trial")
+            local(state)
+        elif args.command == "rollback":
+            local(state, full=True)
+        elif args.command == "select":
+            select(state, args.index)
+        else:
+            {"remote": remote, "confirm": confirm, "persist": persist, "boot": boot}[args.command](state)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(f"sunshine-display: {error}")

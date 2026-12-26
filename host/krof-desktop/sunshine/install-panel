@@ -1,0 +1,50 @@
+#!/bin/bash
+# Run as the desktop user over SSH from this checkout, after reviewing the diff.
+set -euo pipefail
+cd "$(dirname "$0")"
+controller=/usr/local/sbin/sunshine-display
+[[ $(hostname) == krof-desktop && $(id -un) == kurtening ]]
+sudo -v
+sudo "$controller" status | grep -Ex 'Phase: (local|persistent)'
+sudo test ! -e /etc/sunshine-display/panel.env
+sudo test ! -e /etc/sunshine-display/tiles
+sudo test ! -e /var/lib/sunshine-display/pre-panel
+sudo python3 -I -c 'import json; assert "boot_id" in json.load(open("/var/lib/sunshine-display/active.json"))'
+tailscale serve status --json | python3 -c '
+import json,sys
+s=json.load(sys.stdin) or {}
+assert "8443" not in s.get("TCP",{}) and not any(k.endswith(":8443") for k in s.get("Web",{}))
+'
+settings=$(tailscale status --json | python3 -c '
+import sys,json,re
+s=json.load(sys.stdin)
+host=s["Self"]
+owner=s["User"][str(host["UserID"])]["LoginName"]
+dns=host["DNSName"].rstrip(".")
+assert not host.get("Tags") and re.fullmatch(r"[a-zA-Z0-9_.+@-]+",owner)
+assert re.fullmatch(r"[a-zA-Z0-9.-]+",dns)
+print("OWNER="+owner)
+print("ORIGIN=https://"+dns+":8443")
+')
+printf '%s\n' "$settings"
+read -r -p 'Verify this is your personal Tailscale login. Type install to continue: ' answer
+[[ "$answer" == install ]]
+sudo apt-get install python3-aiohttp
+/usr/bin/python3 -B test_panel.py
+units=(sunshine-control.socket sunshine-control@.service sunshine-panel.{socket,service}
+       sunshine-switch-{check,deadline}.{service,timer})
+systemd-analyze verify "${units[@]}"
+if ! id sunshine-panel >/dev/null 2>&1; then
+    sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin sunshine-panel
+fi
+[[ $(id -gn sunshine-panel) == sunshine-panel ]]
+sudo install -o root -g root -m 0700 "$controller" /var/lib/sunshine-display/pre-panel
+sudo install -d -m 0755 /etc/sunshine-display /usr/local/lib/sunshine-panel
+printf '%s\n' "$settings" | sudo install -m 0600 /dev/stdin /etc/sunshine-display/panel.env
+sudo install -m 0644 panel.py panel.html /usr/local/lib/sunshine-panel/
+sudo install -m 0644 "${units[@]}" /etc/systemd/system/
+sudo install -m 0755 sunshine-display "$controller"
+sudo systemctl daemon-reload
+sudo systemctl enable --now sunshine-control.socket sunshine-panel.socket
+sudo "$controller" status --json
+sudo tailscale serve --bg --https=8443 unix:/run/sunshine-panel.sock

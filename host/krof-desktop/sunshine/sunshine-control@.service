@@ -1,0 +1,6 @@
+[Service]
+ExecStart=/usr/local/sbin/sunshine-display dispatch
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+RuntimeMaxSec=100
