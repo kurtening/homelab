@@ -22,7 +22,7 @@ kind: Deployment
 metadata:
   name: minecraft
 spec:
-  replicas: 1
+  replicas: 0
   strategy:
     type: Recreate
   selector:
